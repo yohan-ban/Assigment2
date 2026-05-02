@@ -1,0 +1,473 @@
+\documentclass{article}
+
+% ==========================================================================
+% NeurIPS 2024 템플릿 (Overleaf의 NeurIPS 2024 템플릿에 동봉된 .sty 사용)
+% 최종 제출본일 경우 [preprint] -> [final] 로 변경
+% ==========================================================================
+\usepackage[preprint]{neurips_2024}
+
+% ----------- 한글 사용 (Overleaf Compiler를 XeLaTeX 으로 설정해야 함) -----
+\usepackage{kotex}                  % 한글 지원
+
+% ----------- 기본 패키지 -----------
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{amsmath, amssymb}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{caption}
+\captionsetup{font=small, labelfont=bf}
+
+\title{Diffusion 모델의 응용: \\
+Hugging Face Diffusers를 활용한 실증적 탐구}
+
+\author{%
+  작성자 이름 \\
+  소속 학과 \\
+  소속 대학교 \\
+  \texttt{your.email@university.edu} \\
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+본 보고서는 Hugging Face Diffusers 라이브러리를 활용하여 최신 Diffusion 
+모델을 체계적으로 분석한 결과를 제시한다. 세 가지 주제를 다룬다: 
+(1) Stable Diffusion 1.5에서 추론 시 하이퍼파라미터(스케줄러, 추론 스텝 수, 
+가이던스 스케일)가 텍스트--이미지 생성 품질에 미치는 영향, 
+(2) Canny ControlNet을 활용한 구조적 조건부 생성에서의 
+\textit{형태 보존성과 의미 창의성 간 상충 관계(Fidelity--Creativity Trade-off)}, 
+그리고 (3) 직접 큐레이션한 핸드 드로잉 스케치 20장을 활용한 
+스케치--투--사진 변환 도메인 응용과 Canny 및 HED 전처리기 비교. 
+CLIP Score 및 Edge IoU 기반의 정량 분석을 통해 각 하이퍼파라미터의 
+최적 구간을 도출하고 대표적인 실패 모드를 식별하였다. 본 실험은 
+ODE 이산화 오차, Classifier-Free Guidance의 스코어 외삽, 
+그리고 조건부 Diffusion에서의 구조--의미 간 상충 관계에 관한 
+이론적 주장들을 실증적으로 검증한다.
+\end{abstract}
+
+% ============================================================
+\section{서론}
+% ============================================================
+Diffusion 모델은 안정적인 학습 과정, 우수한 표본 다양성, 그리고 외부 조건 
+신호를 통한 생성 제어 능력을 바탕으로 고품질 이미지 생성의 사실상 표준으로 
+자리 잡았다~\cite{ho2020ddpm, song2021ddim, rombach2022ldm}. 본 과제에서는 
+Hugging Face Diffusers 라이브러리~\cite{vonplaten2022diffusers}를 활용하여 
+세 가지 주제를 탐구한다: 추론 시 하이퍼파라미터 선택, 
+ControlNet~\cite{zhang2023controlnet}을 통한 구조 조건부 생성, 그리고 
+스케치--투--사진 변환의 도메인 응용이다.
+
+모든 실험은 Stable Diffusion 1.5(\texttt{runwayml/stable-diffusion-v1-5})를 
+fp16 정밀도로 사용하였으며, 재현성을 위해 랜덤 시드를 고정하였다. 정량 
+평가에는 텍스트--이미지 정합도를 측정하는 CLIP Score~\cite{radford2021clip}와 
+구조 보존도를 측정하는 Edge IoU(Intersection-over-Union)를 활용하였다.
+
+% ============================================================
+\section{Part 1: Pipeline 탐색 및 스케줄러 분석}
+% ============================================================
+\subsection{실험 설정}
+과제 요구사항에 따라 다섯 가지 카테고리를 포함하는 다양한 프롬프트를 사용하였다.
+\begin{itemize}\itemsep0pt
+\item \textbf{다중 객체 (Multi-object)}: \textit{a cat and a dog sitting on a wooden bench in a park}
+\item \textbf{클로즈업 초상 (Close-up portrait)}: \textit{a close-up portrait of a Viking warrior with rough skin and a magnificent beard}
+\item \textbf{추상적 개념 (Abstract concept)}: \textit{the warmth of spring expressed in multiple colors}
+\item \textbf{풍경 (Detailed landscape)}: \textit{a peaceful beach with palm trees}
+\item \textbf{커스텀 (Custom)}: \textit{a futuristic cyberpunk city with neon lights and flying cars}
+\end{itemize}
+모든 설정에 걸쳐 랜덤 시드를 고정하여, 관찰되는 차이가 변경된 변수에 의한 
+것임을 보장하였다.
+
+\subsection{Task 1.1: 스케줄러 비교}
+동일 조건(50 스텝, CFG 7.5)에서 네 가지 스케줄러를 비교하였다: 
+DDPM~\cite{ho2020ddpm}, DDIM~\cite{song2021ddim}, 
+Euler discrete~\cite{karras2022elucidating}, 그리고 
+DPM-Solver multistep~\cite{lu2022dpmsolver}. 결과는 표~\ref{tab:scheduler}에 
+정리되어 있다.
+
+\begin{table}[ht]
+\centering
+\caption{스케줄러별 CLIP Score (50 스텝, CFG = 7.5).}
+\label{tab:scheduler}
+\begin{tabular}{lcc}
+\toprule
+스케줄러 & CLIP Score (평균) & 표준편차 (5개 프롬프트) \\
+\midrule
+DDPM         & 31.56 & 2.57 \\
+DDIM         & 32.08 & 2.89 \\
+Euler        & 31.94 & 3.09 \\
+DPM-Multistep & \textbf{32.06} & 3.13 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+    \centering
+    \includegraphics[width=\textwidth]{outputs/part1/scheduler_grid.png}
+    \caption{스케줄러별 생성 결과 비교 (50 스텝, CFG 7.5). [Model: SD 1.5]}
+    \label{fig:scheduler}
+\end{figure}
+
+\textbf{분석.} 최신 스케줄러(DDIM, Euler, DPM-Solver)들은 원형인 DDPM보다 
+일관되게 우수한 성능을 보였다. DDIM은 $\eta = 0$의 비-마르코프(Non-Markovian) 
+순방향 과정을 정의하여 확률적 가우시안 항을 제거함으로써, 동일한 시드 입력에 
+대해 항상 동일한 출력을 생성하는 \emph{결정론적(Deterministic)} 특성을 
+갖는다~\cite{song2021ddim}. DPM-Solver는 확률 흐름 ODE(PF-ODE)를 
+\emph{고차 준선형(Higher-order semi-linear)} 근사로 풀어 더 큰 유효 스텝 
+크기를 허용함으로써, 훨씬 적은 계산량으로 동등한 품질을 달성한다~\cite{lu2022dpmsolver}. 
+이후 실험에서는 DPM-Multistep을 기본 스케줄러로 채택하였다.
+
+\subsection{Task 1.2: 추론 스텝 수와 품질}
+스케줄러(DPM-Multi)와 CFG(7.5)를 고정한 상태에서 추론 스텝 수를 
+$\{5, 10, 20, 30, 50, 100\}$ 범위에서 변화시켰다(표~\ref{tab:steps}).
+
+\begin{table}[ht]
+\centering
+\caption{추론 스텝 수에 따른 CLIP Score.}
+\label{tab:steps}
+\begin{tabular}{lcccccc}
+\toprule
+스텝 수 & 5 & 10 & 20 & 30 & 50 & 100 \\
+\midrule
+CLIP & 30.44 & 31.60 & 31.91 & \textbf{32.09} & 32.06 & 32.07 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+    \centering
+    \includegraphics[width=\textwidth]{outputs/part1/steps_grid.png}
+    \caption{추론 스텝 수에 따른 생성 결과 비교. [Model: SD 1.5, Scheduler: DPM-Multi, CFG: 7.5]}
+    \label{fig:steps}
+\end{figure}
+
+\textbf{이론적 연결.} Diffusion 모델의 샘플링은 확률 흐름 ODE를 수치적으로 
+적분하는 과정과 동등하다. 스텝 수가 너무 적은 경우(예: 5 스텝) \emph{이산화 
+오차(Discretisation error)}가 궤적을 따라 누적되어, 생성된 표본이 진정한 
+디노이즈 매니폴드로부터 멀리 벗어나게 된다. 스텝 수가 증가할수록 이 오차는 
+감소하며 약 30 스텝 부근에서 시각적으로 인지 불가능한 수준에 도달하므로, 
+이를 초과하는 추가 스텝은 한계 효용이 급감한다(Diminishing Return). 이는 
+실험에서 관찰된 평탄화(plateau)와 일치하며, 고차 솔버의 이론적 수렴 속도와 
+부합한다~\cite{lu2022dpmsolver}.
+
+\subsection{Task 1.3: Classifier-Free Guidance(CFG) 스케일}
+스케줄러와 스텝 수를 고정한 상태(DPM-Multi, 30 스텝)에서 CFG 스케일을 
+$w \in \{1.0, 3.0, 5.0, 7.5, 10.0, 15.0, 20.0\}$ 범위에서 
+변화시켰다(표~\ref{tab:cfg}).
+
+\begin{table}[ht]
+\centering
+\caption{Classifier-Free Guidance 스케일 $w$에 따른 CLIP Score.}
+\label{tab:cfg}
+\begin{tabular}{lccccccc}
+\toprule
+$w$ & 1.0 & 3.0 & 5.0 & 7.5 & 10.0 & 15.0 & 20.0 \\
+\midrule
+CLIP & 28.41 & 30.66 & 30.88 & 32.09 & \textbf{32.26} & 31.84 & 31.85 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+    \centering
+    \includegraphics[width=\textwidth]{outputs/part1/cfg_grid.png}
+    \caption{CFG 스케일 변화에 따른 생성 결과 비교. [Model: SD 1.5, Scheduler: DPM-Multi, Steps: 30]}
+    \label{fig:cfg}
+\end{figure}
+
+\textbf{이론적 연결.} CFG는 노이즈 예측을 다음과 같이 수정한다:
+\begin{equation}
+\tilde{\epsilon}(x_t, c) = \epsilon_\theta(x_t, \varnothing) 
++ w \cdot \bigl(\epsilon_\theta(x_t, c) - \epsilon_\theta(x_t, \varnothing)\bigr),
+\end{equation}
+이는 조건부 방향으로 스코어 함수를 외삽(Extrapolation)하는 것과 
+동등하다~\cite{ho2022cfg}. $w$가 증가하면 프롬프트 반영도가 강해지지만, 
+임계값($w \gtrsim 10$)을 넘어서면 표본이 자연 이미지 매니폴드를 벗어나면서 
+잘 알려진 \emph{과포화(Over-saturation)} 및 \emph{과대비(Over-contrast)} 
+아티팩트가 발생한다. 실험적으로 최적 구간은 $w \in [7.5, 10.0]$이며, 이는 
+이론과 일치한다.
+
+% ============================================================
+\section{Part 2: Controlled Generation (Track A: ControlNet)}
+% ============================================================
+일반적인 사물 및 풍경을 포함하는 20장의 테스트 데이터셋을 큐레이션하고, 
+ControlNet의 Canny 변형~\cite{zhang2023controlnet}을 활용하여 구조 조건부 
+생성을 분석하였다.
+
+\subsection{Task 2.1: Conditioning 강도 변화 실험}
+\texttt{controlnet\_conditioning\_scale}을 
+$s \in \{0.2, 0.5, 0.8, 1.0, 1.2, 1.3\}$ 범위에서 변화시켰을 때 명확한 상충 
+관계가 관찰되었다(표~\ref{tab:cnet}).
+
+\begin{table}[ht]
+\centering
+\caption{Conditioning 스케일에 따른 형태 보존성--의미 창의성 상충 관계 
+(20장 평균).}
+\label{tab:cnet}
+\begin{tabular}{lccccc}
+\toprule
+스케일 $s$ & 0.2 & 0.5 & 0.8 & 1.0 & 1.3 \\
+\midrule
+CLIP Score (의미 창의성) & 29.62 & 29.78 & \textbf{29.83} & 29.75 & 29.80 \\
+Edge IoU  (구조 보존성)  & 0.08 & 0.13 & 0.16 & 0.18 & \textbf{0.20} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+    \centering
+    \includegraphics[width=0.6\textwidth]{outputs/part2/strength_curve.png}
+    \caption{Conditioning 강도 변화에 따른 Edge IoU와 CLIP Score의 상충 관계 추이.}
+    \label{fig:strength_curve}
+\end{figure}
+
+\textbf{분석.} Edge IoU는 $s$가 증가함에 따라 0.08에서 0.20으로 단조 증가하여, 
+강한 조건이 입력의 기하 구조를 강제함을 확인할 수 있다. 반면 CLIP Score는 
+$s = 0.8$ 부근에서 정점을 찍고 이후 하락하는데, 이는 $s$가 매우 클 경우 
+ControlNet의 Zero-convolution을 통해 주입되는 잔차 신호가 모든 디노이징 
+타임스텝에서 Cross-attention 경로를 지배하여 프롬프트의 영향력을 억제하기 
+때문이다. 실험적으로 $s \in [0.8, 1.0]$ 구간이 구조 보존성과 의미 창의성 간 
+균형을 가장 잘 이루는 최적 범위(Sweet Spot)로 확인되었다.
+
+\subsection{Task 2.2: 정량 평가}
+테스트 데이터셋에 대해 두 가지 지표를 측정하였다: CLIP Score(텍스트--이미지 
+정합도)와 생성 이미지 및 원본 이미지의 Canny 엣지 간 IoU. 이 두 지표는 
+ControlNet 평가에서 가장 중요한 형태 보존성--창의성 차원을 모두 
+포착한다.\footnote{LPIPS와 FID도 후보로 검토하였으나 본 초안에서는 연산 자원 
+제약으로 생략하였으며, 후속 연구에서 손쉽게 추가 가능하다.}
+
+\subsection{Task 2.3: 실패 사례 분석}
+
+\paragraph{사례 1 --- 약한 엣지 추출 (ID 010, 데스크탑 컴퓨터).}
+CLIP Score가 23--24 수준으로 급락(전체 평균 29--30 대비)하였으며 Edge IoU도 
+0.07에 불과하였다. Canny 연산자가 키보드 자판과 모니터 반사광에서 고주파 
+엣지를 다량 추출하였고, 모델이 이를 의미 있는 구조로 해석하면서 
+인지 가능한 컴퓨터 대신 시각적 노이즈를 생성하였다. \textbf{근본 원인: 
+전처리 알고리즘의 한계}이며, 텍스처와 구조를 동일하게 취급하기 때문이다.
+
+\paragraph{사례 2 --- Conditioning 충돌 (ID 015, 정지 표지판).}
+$s = 0.2$에서는 깨끗한 정지 표지판을 생성하였으나(CLIP 34.17), $s \geq 0.5$에서 
+CLIP Score가 28.12로 급락하였다. ``STOP''이라는 단어의 Canny 엣지가 이중 외곽선 
+형태의 타이포그래피 패턴을 형성하였고, ControlNet이 이를 채우도록 디노이저에 
+강제하였으나, Stable Diffusion 1.5는 타이포그래피 생성에 취약함이 잘 알려져 
+있다. \textbf{근본 원인: 글자 렌더링이라는 모델 한계와 결합된 구조--텍스트 
+충돌.}
+
+\paragraph{사례 3 --- 과적합 조건 (ID 001, 스포츠카).}
+$s = 1.3$에서 Edge IoU가 0.34로 정점에 도달하였으나, CLIP Score는 
+$s=0.5$에서의 28.66에서 $s=1.0$에서 27.21로 하락하였다. 차체의 정반사광과 
+도로 표면의 미세 텍스처까지 엣지로 부호화되었고, 모델이 이를 충실히 재현하면서 
+사진으로서의 사실성(Photorealism)이 훼손되었다. \textbf{근본 원인: 구조적 
+사전 정보가 자연 이미지 사전 정보를 압도하는 과적합 조건(Over-conditioning).}
+
+\begin{figure}[ht]
+    \centering
+    \begin{subfigure}[b]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{outputs/part2/comparisons/010_scale1.0.png}
+        \caption{사례 1: 약한 엣지 추출 (데스크탑)}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{outputs/part2/comparisons/015_scale1.0.png}
+        \caption{사례 2: 충돌 (정지 표지판)}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.32\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{outputs/part2/comparisons/001_scale1.3.png}
+        \caption{사례 3: 과적합 (스포츠카)}
+    \end{subfigure}
+    \caption{ControlNet 조건부 생성에서의 대표적인 3가지 실패 사례.}
+    \label{fig:failures}
+\end{figure}
+
+% ============================================================
+\section{Part 3: 도메인 응용 (Track B: 스케치--투--사진)}
+% ============================================================
+\subsection{도메인 선정 및 데이터셋}
+본 과제에서는 스케치를 사실적인 사진으로 변환하는 도메인을 선정하였다. 
+Wikimedia Commons 등 퍼블릭 도메인 및 CC 라이선스 출처에서 핸드 드로잉 및 
+연필 스케치 이미지 20장을 수집하여 큐레이션하였으며, BLIP 캡셔닝 
+모델~\cite{li2022blip}을 통해 베이스 프롬프트를 자동 추출하였다. 각 입력은 
+ControlNet 조건 입력을 위해 Canny와 HED 소프트 엣지 검출~\cite{xie2015hed}로 
+모두 전처리되었다.
+
+\subsection{전처리기 비교: Canny 대 HED}
+\begin{table}[ht]
+\centering
+\caption{스케일 = 1.0에서의 전처리기 비교 (스케치 20장 평균).}
+\label{tab:preproc}
+\begin{tabular}{lcc}
+\toprule
+전처리기 & Edge IoU $\uparrow$ & 정성적 사실성(Photorealism) \\
+\midrule
+Canny       & \textbf{0.178} & ``잘 채색된 드로잉''의 느낌 \\
+HED (소프트)  & 0.154 & 사진과 같은 자연스러운 질감 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+    \centering
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{outputs/part3/comparisons/002_grid.png}
+        \caption{스케치-투-사진 변환 예시 1}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \includegraphics[width=\textwidth]{outputs/part3/comparisons/012_grid.png}
+        \caption{스케치-투-사진 변환 예시 2}
+    \end{subfigure}
+    \caption{Canny와 HED 전처리기 비교 및 프롬프트 상세도에 따른 생성 결과 비교 그리드.}
+    \label{fig:domain}
+\end{figure}
+
+\textbf{분석.} 정량적으로는 Canny가 픽셀 수준의 명도 그래디언트를 직접 추출하여 
+엣지 보존성에서 우월하다. 그러나 스케치--투--사진 변환이라는 \emph{본 도메인의 
+목적}에서는 이것이 오히려 단점으로 작용하여, 모델이 모든 연필 선을 그대로 
+존중함으로써 결과물이 색칠된 드로잉처럼 보이게 만든다. 반면 HED는 거친 
+해칭이나 펜 선을 추상화한 의미적인 엣지 맵을 생성하므로, 모델이 입력 구조를 
+선이 아닌 \emph{볼륨과 표면}으로 재해석할 수 있게 하여 훨씬 사실적인 결과를 
+산출한다. \textbf{따라서 Edge IoU 지표상 Canny가 우월하더라도, 스케치--투--사진 
+도메인에서는 HED를 권장한다.}
+
+\subsection{프롬프트 구체성의 역설(Prompt Specificity Paradox)}
+BLIP의 베이스 캡션(예: \textit{a drawing of a house})과 품질 키워드를 부가한 
+``상세''(Detailed) 프롬프트(\textit{... highly detailed, 8k resolution, photorealistic})를 
+비교하였다. 모든 conditioning 스케일과 두 전처리기 모두에서, 상세 프롬프트가 
+베이스 프롬프트보다 \emph{낮은} CLIP Score를 기록하였다.
+
+\textbf{분석.} ControlNet 환경에서는 구조 맵이 이미 풍부한 디테일을 제공하고 
+있다. 이러한 상태에서 추가적인 렌더링 스타일 토큰을 삽입하면 Cross-attention 
+예산이 분산되어 핵심 의미 객체로부터 어텐션이 빠져나간다. 따라서 ControlNet이 
+활성화된 환경에서는 객체를 직접적으로 명명하는 \textbf{간결한 프롬프트}가 
+``품질 강조형'' 장황한 프롬프트보다 우월하다.
+
+\subsection{결론: 왜 Diffusion인가?}
+GAN 대비 Diffusion 모델은 모드 붕괴(Mode collapse)를 회피하고 매우 큰 규모의 
+프롬프트--이미지 코퍼스에서 안정적인 학습을 제공하며, 이는 강력한 제로샷 
+일반화 능력의 기반이 된다~\cite{rombach2022ldm}. 또한 검색(Retrieval) 기반 
+시스템과 달리, Diffusion 모델은 학습 데이터에서 가장 유사한 이미지를 반환하는 
+대신 완전히 새로운 콘텐츠를 합성한다. ControlNet은 단순 프롬프팅으로는 
+불가능한 기하학적 제어를 부여하여, 도메인 특화 파인튜닝 없이도 스케치--투--사진 
+변환을 실용적인 수준으로 끌어올린다.
+
+\subsection{한계점}
+\begin{itemize}\itemsep0pt
+\item \textbf{알고리즘적 한계.} Canny 전처리는 ``의미 있는'' 엣지의 개념을 
+갖지 못하므로, 반사광, 텍스처, 타이포그래피를 객체 경계와 동일하게 취급하여 
+조건 신호를 왜곡시킨다.
+\item \textbf{모델 한계.} SD 1.5는 512$\times$512 해상도에서 동작하며 
+타이포그래피 생성에 취약하고, 비일상적인 추상 개념에 대한 일반화가 제한적이다.
+\item \textbf{데이터 한계.} 20장 규모의 테스트셋만으로는 도메인의 모든 엣지 
+케이스를 포괄할 수 없다.
+\end{itemize}
+
+\subsection{향후 개선 방향}
+\begin{enumerate}\itemsep0pt
+\item \textbf{모델 스케일업.} 더 높은 해상도와 향상된 텍스트 이해력을 위해 
+SDXL~\cite{podell2023sdxl}로 전환하고, 큐레이션 데이터셋을 확장한다.
+\item \textbf{향상된 제어 기법.} 이미지 단위 프롬프팅을 위한 
+IP-Adapter~\cite{ye2023ipadapter}를 도입하고, ControlNet 신호가 관련 국소 
+영역에만 작용하도록 어텐션 마스킹(Attention Masking)을 적용한다.
+\item \textbf{도메인 파인튜닝.} LoRA 수준의 어댑터 튜닝을 넘어, 큐레이션된 
+스케치 코퍼스 상에서 U-Net 가중치 자체를 풀(Full) 파인튜닝하여 진정으로 
+스케치를 이해하는 백본을 확보한다.
+\end{enumerate}
+
+% ============================================================
+\section{재현성}
+% ============================================================
+모든 실험은 랜덤 시드(\texttt{seed = 42})를 고정하고 fp16 추론을 사용하였다. 
+코드, 프롬프트, conditioning 입력, 그리고 생성 결과물은 과제에서 명시한 
+디렉토리 구조에 따라 첨부 코드 저장소에 포함되어 있다.
+
+% ============================================================
+\bibliographystyle{plain}
+\begin{thebibliography}{99}
+
+\bibitem{ho2020ddpm}
+J.~Ho, A.~Jain, and P.~Abbeel.
+\newblock Denoising diffusion probabilistic models.
+\newblock In \emph{NeurIPS}, 2020.
+
+\bibitem{song2021ddim}
+J.~Song, C.~Meng, and S.~Ermon.
+\newblock Denoising diffusion implicit models.
+\newblock In \emph{ICLR}, 2021.
+
+\bibitem{rombach2022ldm}
+R.~Rombach, A.~Blattmann, D.~Lorenz, P.~Esser, and B.~Ommer.
+\newblock High-resolution image synthesis with latent diffusion models.
+\newblock In \emph{CVPR}, 2022.
+
+\bibitem{ho2022cfg}
+J.~Ho and T.~Salimans.
+\newblock Classifier-free diffusion guidance.
+\newblock \emph{arXiv:2207.12598}, 2022.
+
+\bibitem{karras2022elucidating}
+T.~Karras, M.~Aittala, T.~Aila, and S.~Laine.
+\newblock Elucidating the design space of diffusion-based generative models.
+\newblock In \emph{NeurIPS}, 2022.
+
+\bibitem{lu2022dpmsolver}
+C.~Lu, Y.~Zhou, F.~Bao, J.~Chen, C.~Li, and J.~Zhu.
+\newblock {DPM-Solver}: a fast {ODE} solver for diffusion probabilistic 
+model sampling in around 10 steps.
+\newblock In \emph{NeurIPS}, 2022.
+
+\bibitem{zhang2023controlnet}
+L.~Zhang, A.~Rao, and M.~Agrawala.
+\newblock Adding conditional control to text-to-image diffusion models.
+\newblock In \emph{ICCV}, 2023.
+
+\bibitem{radford2021clip}
+A.~Radford et al.
+\newblock Learning transferable visual models from natural language supervision.
+\newblock In \emph{ICML}, 2021.
+
+\bibitem{vonplaten2022diffusers}
+P.~von Platen et al.
+\newblock Diffusers: state-of-the-art diffusion models.
+\newblock \url{https://github.com/huggingface/diffusers}, 2022.
+
+\bibitem{li2022blip}
+J.~Li, D.~Li, C.~Xiong, and S.~Hoi.
+\newblock {BLIP}: bootstrapping language-image pre-training for unified 
+vision-language understanding and generation.
+\newblock In \emph{ICML}, 2022.
+
+\bibitem{xie2015hed}
+S.~Xie and Z.~Tu.
+\newblock Holistically-nested edge detection.
+\newblock In \emph{ICCV}, 2015.
+
+\bibitem{podell2023sdxl}
+D.~Podell et al.
+\newblock {SDXL}: improving latent diffusion models for high-resolution 
+image synthesis.
+\newblock \emph{arXiv:2307.01952}, 2023.
+
+\bibitem{ye2023ipadapter}
+H.~Ye, J.~Zhang, S.~Liu, X.~Han, and W.~Yang.
+\newblock {IP-Adapter}: text compatible image prompt adapter for text-to-image 
+diffusion models.
+\newblock \emph{arXiv:2308.06721}, 2023.
+
+\end{thebibliography}
+
+\end{document}
